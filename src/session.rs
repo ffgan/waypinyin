@@ -130,6 +130,9 @@ pub struct UserDict {
     typing_choices: HashMap<String, TypingChoice>,
     /// Reading `ni'hao` → word → decayed-at-`tick` count.
     words: HashMap<String, HashMap<String, Entry>>,
+    word_count: usize,
+    /// A snapshot for speculative preloading, separate from live candidate weights.
+    preload_fallback: Option<(u32, Vec<String>)>,
     /// Old logs keyed by the exact letters the user typed.
     legacy: HashMap<String, HashMap<String, u32>>,
     /// Previous commit → following word.
@@ -413,8 +416,30 @@ impl UserDict {
             .collect()
     }
 
-    fn preload_inputs(&self) -> Arc<[String]> {
+    fn preload_inputs(&mut self) -> Arc<[String]> {
         let mut favorite = self.frequent_inputs();
+        if favorite.len() == PRELOAD_FAVORITES {
+            return favorite.into();
+        }
+        if self
+            .preload_fallback
+            .as_ref()
+            .is_none_or(|(tick, _)| self.tick.saturating_sub(*tick) >= HALF_LIFE)
+        {
+            self.preload_fallback = Some((self.tick, self.fallback_inputs()));
+        }
+        for raw in &self.preload_fallback.as_ref().unwrap().1 {
+            if favorite.len() == PRELOAD_FAVORITES {
+                break;
+            }
+            if !favorite.contains(raw) {
+                favorite.push(raw.clone());
+            }
+        }
+        favorite.into()
+    }
+
+    fn fallback_inputs(&self) -> Vec<String> {
         // Older logs already contain useful frequencies, even without P rows.
         let mut older: HashMap<String, u32> = HashMap::new();
         for (reading, words) in &self.words {
@@ -447,15 +472,13 @@ impl UserDict {
         }
         let mut older: Vec<_> = older.into_iter().collect();
         older.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        for (raw, _) in older {
-            if favorite.len() == PRELOAD_FAVORITES {
-                break;
-            }
-            if !favorite.contains(&raw) {
-                favorite.push(raw);
-            }
-        }
-        favorite.into()
+        // Include enough entries that overlap with the live favorites cannot
+        // leave slots empty when a different set of input codes becomes hot.
+        older
+            .into_iter()
+            .take(PRELOAD_FAVORITES * 2)
+            .map(|(raw, _)| raw)
+            .collect()
     }
 
     fn fold_word(&mut self, reading: &str, word: &str, tick: u32, count: u32, coined: bool) {
@@ -471,6 +494,7 @@ impl UserDict {
                 tick,
                 coined: false,
             });
+        self.word_count += usize::from(entry.count == 0);
         if tick >= entry.tick {
             let base = decayed(entry.count, entry.tick, tick);
             entry.count = base.saturating_add(count);
@@ -571,6 +595,7 @@ impl UserDict {
                 tick: now,
                 coined: false,
             });
+        self.word_count += usize::from(entry.count == 0);
         let base = decayed(entry.count, entry.tick, now);
         entry.count = base.saturating_add(1);
         entry.tick = now;
@@ -644,6 +669,7 @@ impl UserDict {
             return false;
         };
         let removed = map.remove(word).is_some();
+        self.word_count -= usize::from(removed);
         if map.is_empty() {
             self.words.remove(reading);
             self.untrack_reading(reading);
@@ -812,7 +838,7 @@ impl UserDict {
     }
 
     fn word_count(&self) -> usize {
-        self.words.values().map(HashMap::len).sum()
+        self.word_count
     }
 
     fn live_len(&self) -> usize {
@@ -828,21 +854,31 @@ impl UserDict {
         if extra == 0 {
             return;
         }
-        let mut rows = Vec::new();
-        for (reading, map) in &self.words {
-            for (word, entry) in map {
-                let weight = decayed(entry.count, entry.tick, self.tick);
-                rows.push((weight, entry.tick, reading.clone(), word.clone()));
-            }
-        }
-        rows.sort_by(|left, right| {
-            left.0
-                .cmp(&right.0)
-                .then(left.1.cmp(&right.1))
-                .then(left.2.cmp(&right.2))
-                .then(left.3.cmp(&right.3))
+        let now = self.tick;
+        let rows = self.words.iter().flat_map(|(reading, map)| {
+            map.iter().map(move |(word, entry)| {
+                (
+                    decayed(entry.count, entry.tick, now),
+                    entry.tick,
+                    reading,
+                    word,
+                )
+            })
         });
-        for (_, _, reading, word) in rows.into_iter().take(extra) {
+        let removed: Vec<_> = if extra == 1 {
+            rows.min()
+                .into_iter()
+                .map(|(_, _, reading, word)| (reading.clone(), word.clone()))
+                .collect()
+        } else {
+            let mut rows: Vec<_> = rows.collect();
+            rows.sort_unstable();
+            rows.into_iter()
+                .take(extra)
+                .map(|(_, _, reading, word)| (reading.clone(), word.clone()))
+                .collect()
+        };
+        for (reading, word) in removed {
             self.remove_word(&reading, &word);
             if persist {
                 self.append(&format!("D\t{reading}\t{word}"));
@@ -1043,7 +1079,7 @@ impl Session {
     /// Creates a session with fixed preferences; this constructor does not reload disk settings.
     pub fn with_preferences(
         lexicon: Arc<Lexicon>,
-        user: UserDict,
+        mut user: UserDict,
         preferences: crate::InputPreferences,
     ) -> Self {
         let lexicon = Arc::new(lexicon.with_preferences(preferences));
@@ -1109,12 +1145,27 @@ impl Session {
             self.clear_ranking_context();
             return;
         }
-        let count = text.chars().count();
-        if cursor != anchor || cursor as usize > count || anchor as usize > count {
+        if cursor != anchor {
             self.clear_ranking_context();
             return;
         }
-        let next = context_tail(text.chars().take(cursor as usize));
+        let end = if cursor == 0 {
+            0
+        } else if let Some((offset, ch)) = text.char_indices().nth(cursor as usize - 1) {
+            offset + ch.len_utf8()
+        } else {
+            self.clear_ranking_context();
+            return;
+        };
+        let before = &text[..end];
+        let start = before
+            .char_indices()
+            .rev()
+            .take(64)
+            .take_while(|&(_, ch)| !context_boundary(ch))
+            .last()
+            .map_or(end, |(offset, _)| offset);
+        let next = before[start..].to_owned();
         let moved = self
             .surrounding_context
             .as_ref()
@@ -2144,13 +2195,17 @@ impl Board {
     }
 }
 
+fn context_boundary(ch: char) -> bool {
+    matches!(
+        ch,
+        '。' | '！' | '？' | '\n' | '\r' | '.' | '!' | '?' | ';' | '；'
+    )
+}
+
 fn context_tail(chars: impl Iterator<Item = char>) -> String {
     let mut tail = std::collections::VecDeque::with_capacity(64);
     for ch in chars {
-        if matches!(
-            ch,
-            '。' | '！' | '？' | '\n' | '\r' | '.' | '!' | '?' | ';' | '；'
-        ) {
+        if context_boundary(ch) {
             tail.clear();
         } else {
             if tail.len() == 64 {
@@ -2576,7 +2631,7 @@ mod input_history_tests {
             "P\t1\tnihao\t1\n".repeat(600)
         );
         fs::write(&path, body).unwrap();
-        let compacted = UserDict::load_from(&path);
+        let mut compacted = UserDict::load_from(&path);
         assert_eq!(compacted.inputs["nihao"].count, 600);
         assert!(fs::read_to_string(&path).unwrap().lines().count() < 10);
         assert_eq!(
@@ -2641,9 +2696,31 @@ mod input_history_tests {
 
     #[test]
     fn existing_word_and_legacy_records_seed_preload_without_new_history() {
-        let user = UserDict::from_log("U\t1\tni'hao\t你好\t5\t0\nzg\t中国\t3\n");
+        let mut user = UserDict::from_log("U\t1\tni'hao\t你好\t5\t0\nzg\t中国\t3\n");
         assert!(user.frequent_inputs().is_empty());
         let seed = user.preload_inputs();
         assert_eq!(&*seed, ["nihao", "zg"]);
+    }
+
+    #[test]
+    fn word_limit_counts_entries_through_updates_eviction_and_replay() {
+        let mut user = UserDict::default();
+        for i in 0..MAX_USER_WORDS {
+            let reading: String = [i / (26 * 26), i / 26 % 26, i % 26]
+                .into_iter()
+                .map(|n| char::from(b'a' + n as u8))
+                .collect();
+            user.fold_word(&reading, "甲", 1, 1, false);
+        }
+        user.fold_word("aaa", "甲", 1, 1, false);
+        assert_eq!(user.word_count(), MAX_USER_WORDS);
+        user.bump(2, "zzzz", "乙", false);
+        assert!(!user.words.contains_key("aab"));
+        assert!(user.words.contains_key("aaa"));
+        assert_eq!(user.word_count(), MAX_USER_WORDS);
+        let mut restored = UserDict::from_log(&user.snapshot());
+        assert!(restored.remove_word("zzzz", "乙"));
+        assert!(!restored.remove_word("zzzz", "乙"));
+        assert_eq!(restored.word_count(), MAX_USER_WORDS - 1);
     }
 }

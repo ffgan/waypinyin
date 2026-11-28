@@ -86,6 +86,17 @@
       "required_evidence": []
     },
     {
+      "path": "data/ranking-examples.txt",
+      "sha256": "1ba4a4bb6fb45031139764426a47b6cd8a5b2b434bf64364fe164747a570a924",
+      "upstream_urls": [],
+      "upstream_revision": null,
+      "claimed_license": "MIT",
+      "copyright": "Waypinyin contributors",
+      "transformation": "Original chat and office usage examples for character n-gram ranking. Separate from the quality fixtures and personal input history.",
+      "license_status": "verified-local",
+      "required_evidence": []
+    },
+    {
       "path": "data/context-model.txt",
       "sha256": "cadf0458f18e8536bc2bc760db0124f8bc94914feead7dca233a89cd41fe70e1",
       "upstream_urls": [],

@@ -520,8 +520,16 @@ fn segmentations(input: &str, lex: &Lexicon, allow_split: bool) -> Vec<(Vec<u16>
         path: &mut Vec<u16>,
         out: &mut Vec<(Vec<u16>, i64)>,
         budget: &mut usize,
+        dead_visits: &mut [usize],
     ) {
         if out.len() >= 48 || *budget == 0 {
+            return;
+        }
+        let before = *budget;
+        let count_before = out.len();
+        if let Some(&visits) = dead_visits.get(input.len()).filter(|&&visits| visits != 0) {
+            // Charge the original visits so later branches see the same budget.
+            *budget = budget.saturating_sub(visits);
             return;
         }
         *budget -= 1;
@@ -547,7 +555,15 @@ fn segmentations(input: &str, lex: &Lexicon, allow_split: bool) -> Vec<(Vec<u16>
             for syl in &cont {
                 let n = lex.syl(*syl).len();
                 path.push(*syl);
-                walk(&input[n..], lex, allow_split, path, out, budget);
+                walk(
+                    &input[n..],
+                    lex,
+                    allow_split,
+                    path,
+                    out,
+                    budget,
+                    dead_visits,
+                );
                 path.pop();
             }
         }
@@ -571,9 +587,19 @@ fn segmentations(input: &str, lex: &Lexicon, allow_split: bool) -> Vec<(Vec<u16>
                 path.pop();
             }
         }
+        if *budget > 0 && count_before == out.len() {
+            if let Some(visits) = dead_visits.get_mut(input.len()) {
+                *visits = before - *budget;
+            }
+        }
     }
 
     let mut out = Vec::new();
+    let mut dead_visits = if input.len() >= 16 {
+        vec![0; input.len() + 1]
+    } else {
+        Vec::new()
+    };
     walk(
         input,
         lex,
@@ -581,6 +607,7 @@ fn segmentations(input: &str, lex: &Lexicon, allow_split: bool) -> Vec<(Vec<u16>
         &mut Vec::new(),
         &mut out,
         &mut 8192,
+        &mut dead_visits,
     );
     out
 }
@@ -1342,22 +1369,90 @@ struct SentencePath {
     edited: bool,
 }
 
+impl SentencePath {
+    fn reuse(&mut self, parent: &Self) {
+        self.text.clone_from(&parent.text);
+        self.reading.clone_from(&parent.reading);
+        self.words = parent.words;
+        self.edited = parent.edited;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RepairSteps {
+    fuzzy: u128,
+    edited: Option<usize>,
+}
+
+impl RepairSteps {
+    fn for_syllable(rest: &str, syllable: &str, prefs: crate::InputPreferences) -> Self {
+        let mut fuzzy = 0;
+        for len in 1..=rest.len().min(syllable.len() + 1) {
+            let typed = &rest[..len];
+            if !typed.as_bytes()[len - 1].is_ascii_lowercase() {
+                break;
+            }
+            if matches!(piece_match(prefs, typed, syllable), Some(Kind::Fuzzy)) {
+                fuzzy |= 1u128 << (len - 1);
+            }
+        }
+        let edited = one_edit_full(rest, syllable)
+            .filter(|&len| len > 0 && rest[..len].bytes().all(|b| b.is_ascii_lowercase()));
+        Self { fuzzy, edited }
+    }
+}
+
+/// A zero cell is uncomputed. Standard Pinyin syllables and the one-letter
+/// repair fit in 24 bits of lengths; unusually long local syllables still
+/// use the general matcher. Materialize rows only for positions visited.
+fn cached_repair_steps(
+    row: &mut Vec<u32>,
+    syllable_count: usize,
+    id: u16,
+    rest: &str,
+    syllable: &str,
+    prefs: crate::InputPreferences,
+) -> RepairSteps {
+    if syllable.len() >= 24 || syllable_count > 4096 {
+        return RepairSteps::for_syllable(rest, syllable, prefs);
+    }
+    if row.is_empty() {
+        row.resize(syllable_count, 0);
+    }
+    const READY: u32 = 1 << 31;
+    const FUZZY: u32 = (1 << 24) - 1;
+    let cell = &mut row[usize::from(id)];
+    if *cell == 0 {
+        let steps = RepairSteps::for_syllable(rest, syllable, prefs);
+        *cell = READY | ((steps.edited.unwrap_or(0) as u32) << 24) | steps.fuzzy as u32;
+        return steps;
+    }
+    let edited = ((*cell & !READY) >> 24) as usize;
+    RepairSteps {
+        fuzzy: u128::from(*cell & FUZZY),
+        edited: (edited > 0).then_some(edited),
+    }
+}
+
+fn looks_like_initials(input: &str) -> bool {
+    // a/e/o can be the first letter of a zero-initial syllable.
+    !input.bytes().any(|b| matches!(b, b'i' | b'u' | b'v'))
+}
+
 fn compose_sentences(
     input: &str,
     lex: &Lexicon,
     fully_spelled: bool,
 ) -> Vec<(String, Vec<String>, f64)> {
-    // Short word prefixes already have dictionary correction and completion.
-    // Do not spend a sentence-model search budget on an unfinished word.
-    if lex.context_enabled() && lex.ranking_context.is_empty() && input.len() < 8 {
-        let mut fallback = lex.clone();
-        fallback.preferences.contextual = false;
-        return compose_sentence_search(input, &fallback, fully_spelled, false);
-    }
     if lex.context_enabled() && lex.ranking_context.is_empty() {
         let mut fallback = lex.clone();
         fallback.preferences.contextual = false;
         let anchored = compose_sentence_search(input, &fallback, fully_spelled, false);
+        // Leave short word prefixes to the dictionary. Six or seven initials
+        // can already spell a clause, so let the model rank weakly anchored ones.
+        if input.len() < 8 && (input.len() < 6 || fully_spelled || !looks_like_initials(input)) {
+            return anchored;
+        }
         if let Some((text, _, _)) = anchored.first() {
             let chars: Vec<_> = text.chars().collect();
             let known = chars
@@ -1380,6 +1475,9 @@ fn compose_sentences(
     }
 }
 
+#[path = "initials.rs"]
+mod initials;
+
 fn compose_sentence_search(
     input: &str,
     lex: &Lexicon,
@@ -1393,9 +1491,37 @@ fn compose_sentence_search(
         return Vec::new();
     }
     let n = input.len();
+    let mut after_separator = [0; 129];
+    after_separator[n] = n;
+    for (pos, byte) in input.bytes().enumerate().rev() {
+        after_separator[pos] = if byte == b'\'' {
+            after_separator[pos + 1]
+        } else {
+            pos
+        };
+    }
     let model = lex.model.as_deref().filter(|_| lex.preferences.contextual);
-    let beam_width = if model.is_some() { 4 } else { 8 };
-    let target_limit = beam_width * 2;
+    // Abbreviations produce many more trie branches. Reserve beam space for
+    // competing sentence prefixes and bound how much of one word can be
+    // inferred from initials before a word boundary is required.
+    const MAX_WORD_INITIALS: usize = 4;
+    let bounded_initials =
+        model.is_some() && !fully_spelled && !repair && looks_like_initials(input);
+    let beam_width = if model.is_none() {
+        8
+    } else if bounded_initials {
+        5
+    } else {
+        4
+    };
+    let lookahead = model.filter(|_| bounded_initials && !input.contains('\''));
+    // Collect more prefixes before pruning with the next typed initial.
+    // No more than beam_width prefixes expand trie edges at each boundary.
+    let target_limit = if lookahead.is_some() {
+        18
+    } else {
+        beam_width * 2
+    };
     let (context_chars, context_tokens) = if model.is_some() {
         lex.context_history
     } else {
@@ -1424,10 +1550,30 @@ fn compose_sentence_search(
     let mut bonuses: FxHashMap<u64, f64> = FxHashMap::default();
     let mut model_bonuses: FxHashMap<[u64; 5], f64> = FxHashMap::default();
     let mut features: FxHashMap<u32, crate::language_model::WordFeatures> = FxHashMap::default();
+    let mut word_costs = FxHashMap::default();
+    let mut model_word_cost = |model: &crate::language_model::LanguageModel, word: &WordRec| {
+        let key = (word.text, word.score);
+        if let Some(&cost) = word_costs.get(&key) {
+            return cost;
+        }
+        let original = (lex.ln_corpus - (word.score.max(1) as f64).ln()).max(0.0);
+        let cost = model.word_cost(original, lex.text(word.text));
+        if word_costs.len() < 4096 {
+            word_costs.insert(key, cost);
+        }
+        cost
+    };
+    let mut repairs = if repair {
+        vec![Vec::new(); n]
+    } else {
+        Vec::new()
+    };
+    let syllable_count = lex.syls.off.len() - 1;
     // Reuse traversal storage across word boundaries. Clearing retains capacity
     // without changing the stack order or any visited-state decisions.
     let mut stack = Vec::new();
     let mut seen: FxHashMap<u64, f64> = FxHashMap::default();
+    let mut tail_scales = [0.0; 129];
     let mut budget = 60_000usize;
     for start in 0..n {
         if budget == 0 {
@@ -1437,18 +1583,31 @@ fn compose_sentence_search(
             continue;
         }
         paths[start].sort_by(|a, b| a.cost.total_cmp(&b.cost).then(a.text.cmp(&b.text)));
-        paths[start].truncate(beam_width);
+        if let Some(model) = lookahead {
+            initials::trim(
+                &mut paths[start],
+                beam_width,
+                input.as_bytes()[start],
+                lex,
+                model,
+            );
+        } else {
+            paths[start].truncate(beam_width);
+        }
         let parents = std::mem::take(&mut paths[start]);
-        let begin = skip_sep(input, start);
+        let begin = after_separator[start];
         if begin == n {
             continue;
         }
         stack.clear();
-        stack.push((0u32, begin, 0.0, false));
+        stack.push((0u32, begin, 0.0, false, 0));
         seen.clear();
         let mut visited = 0;
-        while let Some((node, pos, penalty, edited)) = stack.pop() {
-            let state_key = (u64::from(node) << 32) | ((pos as u64) << 1) | u64::from(edited);
+        while let Some((node, pos, penalty, edited, initials)) = stack.pop() {
+            let state_key = (u64::from(node) << 32)
+                | ((pos as u64) << 4)
+                | ((initials as u64) << 1)
+                | u64::from(edited);
             match seen.entry(state_key) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     if *entry.get() <= penalty {
@@ -1469,7 +1628,7 @@ fn compose_sentence_search(
                 break;
             }
             if node != 0 {
-                let end = skip_sep(input, pos);
+                let end = after_separator[pos];
                 let mut node_reading = None;
                 let words = lex.node_words(node);
                 let mut model_bonus = |parent: &SentencePath, index: usize| {
@@ -1503,45 +1662,55 @@ fn compose_sentence_search(
                     }
                     value
                 };
-                // Compare 32 homophones against the leading context, retaining
-                // four frequency leaders plus two context leaders. All parent
-                // histories still score these surviving words independently.
-                let mut selected: Vec<usize> = (0..words.len().min(4)).collect();
-                if let Some(selected_model) = model.filter(|_| words.len() > 4) {
-                    for parent in parents.iter().take(1) {
-                        let mut ranked: Vec<_> = words
-                            .iter()
-                            .take(32)
-                            .enumerate()
-                            .map(|(i, w)| {
-                                let original =
-                                    (lex.ln_corpus - (w.score.max(1) as f64).ln()).max(0.0);
-                                let cost = selected_model.word_cost(original, lex.text(w.text))
-                                    - model_bonus(parent, i);
-                                (i, cost)
-                            })
-                            .collect();
-                        ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-                        for (index, _) in ranked.into_iter().take(2) {
-                            if !selected.contains(&index) {
-                                selected.push(index);
-                            }
+                // Keep four frequency leaders plus two context leaders.
+                // Abbreviations visit more readings, so scan fewer homophones
+                // per reading. Each parent still scores the survivors itself.
+                let mut leaders = [(usize::MAX, f64::INFINITY); 2];
+                let mut model_costs = [0.0; 32];
+                let mut leading_bonuses = [0.0; 32];
+                let scored = model.filter(|_| words.len() > 4);
+                let homophones = if initials > 0 { 16 } else { 32 };
+                if let Some(selected_model) = scored {
+                    for (i, w) in words.iter().take(homophones).enumerate() {
+                        let base = model_word_cost(selected_model, w);
+                        model_costs[i] = base;
+                        let contextual = model_bonus(&parents[0], i);
+                        leading_bonuses[i] = contextual;
+                        let cost = base - contextual;
+                        // Traversal already visits equal-cost words by index.
+                        if cost.total_cmp(&leaders[0].1).is_lt() {
+                            leaders[1] = leaders[0];
+                            leaders[0] = (i, cost);
+                        } else if cost.total_cmp(&leaders[1].1).is_lt() {
+                            leaders[1] = (i, cost);
                         }
                     }
                 }
+                let selected = (0..words.len().min(4)).chain(
+                    leaders
+                        .into_iter()
+                        .map(|(i, _)| i)
+                        .filter(|&i| (4..32).contains(&i)),
+                );
                 for index in selected {
                     let word = &words[index];
                     let text = lex.text(word.text);
-                    let dictionary_cost =
-                        (lex.ln_corpus - (word.score.max(1) as f64).ln()).max(0.0);
-                    let base = if let Some(model) = model {
-                        model.word_cost(dictionary_cost, text)
+                    let base = if scored.is_some() {
+                        model_costs[index]
+                    } else if let Some(model) = model {
+                        model_word_cost(model, word)
                     } else {
-                        dictionary_cost
+                        (lex.ln_corpus - (word.score.max(1) as f64).ln()).max(0.0)
                     } + penalty;
-                    let last = text.chars().last();
-                    let token = crate::language_model::LanguageModel::token(text);
-                    for parent in &parents {
+                    let mut tail = text.chars().rev();
+                    let last = tail.next();
+                    let previous = model.and_then(|_| tail.next());
+                    let token = if model.is_some() {
+                        crate::language_model::LanguageModel::token(text)
+                    } else {
+                        0
+                    };
+                    for (parent_index, parent) in parents.iter().enumerate() {
                         if parent.edited && edited {
                             continue;
                         }
@@ -1556,7 +1725,11 @@ fn compose_sentence_search(
                             }
                             bonus
                         };
-                        let contextual = model_bonus(parent, index);
+                        let contextual = if parent_index == 0 && scored.is_some() {
+                            leading_bonuses[index]
+                        } else {
+                            model_bonus(parent, index)
+                        };
                         let cost = parent.cost + base
                             - bonus * model.map_or(1.0, |m| m.prior_weight)
                             - contextual;
@@ -1567,15 +1740,21 @@ fn compose_sentence_search(
                             continue;
                         }
                         let mut next_chars = parent.chars;
-                        for ch in text.chars() {
-                            next_chars = [next_chars[1], ch as u64];
+                        if let Some((last, previous)) = last.zip(previous) {
+                            next_chars = [previous as u64, last as u64];
+                        } else if let Some(last) = last.filter(|_| model.is_some()) {
+                            next_chars = [next_chars[1], last as u64];
                         }
                         let next_tokens = [parent.tokens[1], token];
+                        let matches_text = |p: &SentencePath| {
+                            p.text.len() == parent.text.len() + text.len()
+                                && p.text.starts_with(&parent.text)
+                                && &p.text[parent.text.len()..] == text
+                        };
+                        let mut recycled = None;
                         // Before the final boundary, paths with the same LM
-                        // history have identical future costs. Keep only the
-                        // cheapest state instead of filling the beam with
-                        // alternate prefixes that can never overtake it.
-                        // Final alternatives retain their distinct visible text.
+                        // history have identical future costs. Keep up to two
+                        // distinct prefixes and only the cheapest path for each.
                         if model.is_some() && end < n {
                             let same_state = |p: &SentencePath| {
                                 p.chars == next_chars
@@ -1585,40 +1764,49 @@ fn compose_sentence_search(
                             };
                             let mut count = 0;
                             let mut worst_state: Option<(usize, f64)> = None;
+                            let mut duplicate = None;
                             for (i, p) in target.iter().enumerate().filter(|(_, p)| same_state(p)) {
+                                if matches_text(p) {
+                                    duplicate = Some((i, p.cost));
+                                    break;
+                                }
                                 count += 1;
                                 if worst_state.is_none_or(|(_, cost)| p.cost >= cost) {
                                     worst_state = Some((i, p.cost));
                                 }
                             }
-                            if count >= 2 {
-                                let (i, worst_cost) = worst_state.unwrap();
-                                if worst_cost <= cost {
+                            if let Some((i, previous_cost)) =
+                                duplicate.or(worst_state.filter(|_| count >= 2))
+                            {
+                                if previous_cost <= cost {
                                     continue;
                                 }
-                                target.swap_remove(i);
+                                recycled = Some(target.swap_remove(i));
                             }
                         }
                         // Compare concatenations before allocating the new path.
                         let same_text = |p: &SentencePath| {
                             (model.is_none() || end == n)
                                 && p.edited == (parent.edited || edited)
-                                && p.text.len() == parent.text.len() + text.len()
-                                && p.text.starts_with(&parent.text)
-                                && &p.text[parent.text.len()..] == text
+                                && matches_text(p)
                         };
                         if let Some(index) = target.iter().position(same_text) {
                             if target[index].cost <= cost {
                                 continue;
                             }
-                            target.swap_remove(index);
+                            recycled = Some(target.swap_remove(index));
                         }
                         if target.len() == target_limit {
-                            target.swap_remove(worst[end]);
+                            recycled = Some(target.swap_remove(worst[end]));
                         }
                         // Keep the original replacement and tie-breaking order,
                         // but copy text/readings only for paths that survive it.
-                        let mut next = parent.clone();
+                        let mut next = if let Some(mut replaced) = recycled {
+                            replaced.reuse(parent);
+                            replaced
+                        } else {
+                            parent.clone()
+                        };
                         next.cost = cost;
                         next.text.push_str(text);
                         next.last = last.or(parent.last);
@@ -1653,30 +1841,35 @@ fn compose_sentence_search(
             for edge in edges {
                 let syl = lex.syl(edge.syl);
                 if repair {
-                    for len in 1..=rest.len().min(syl.len() + 1) {
-                        let typed = &rest[..len];
-                        if !typed.bytes().all(|b| b.is_ascii_lowercase()) {
-                            break;
-                        }
-                        if matches!(piece_match(lex.preferences, typed, syl), Some(Kind::Fuzzy)) {
-                            stack.push((
-                                edge.node,
-                                skip_sep(input, pos + len),
-                                penalty + 4.0,
-                                edited,
-                            ));
-                        }
+                    let steps = cached_repair_steps(
+                        &mut repairs[pos],
+                        syllable_count,
+                        edge.syl,
+                        rest,
+                        syl,
+                        lex.preferences,
+                    );
+                    let mut fuzzy = steps.fuzzy;
+                    while fuzzy != 0 {
+                        let len = fuzzy.trailing_zeros() as usize + 1;
+                        fuzzy &= fuzzy - 1;
+                        stack.push((
+                            edge.node,
+                            after_separator[pos + len],
+                            penalty + 4.0,
+                            edited,
+                            0,
+                        ));
                     }
                     if !edited {
-                        if let Some(len) = one_edit_full(rest, syl) {
-                            if len > 0 && rest[..len].bytes().all(|b| b.is_ascii_lowercase()) {
-                                stack.push((
-                                    edge.node,
-                                    skip_sep(input, pos + len),
-                                    penalty + 8.0,
-                                    true,
-                                ));
-                            }
+                        if let Some(len) = steps.edited {
+                            stack.push((
+                                edge.node,
+                                after_separator[pos + len],
+                                penalty + 8.0,
+                                true,
+                                0,
+                            ));
                         }
                     }
                 }
@@ -1703,31 +1896,50 @@ fn compose_sentence_search(
                     // Complete only the final, open syllable. Stretching an
                     // already complete spelling costs tenfold frequency per
                     // added letter, as in dictionary prefix matching.
-                    let tail_scale = if lex.syllable_id(rest).is_some() {
-                        std::f64::consts::LN_10
-                    } else {
-                        0.25
-                    };
-                    lengths[count] = (rest.len(), tail_scale * (syl.len() - rest.len()) as f64);
+                    let tail_scale = &mut tail_scales[pos];
+                    if *tail_scale == 0.0 {
+                        *tail_scale = if lex.syllable_id(rest).is_some() {
+                            std::f64::consts::LN_10
+                        } else {
+                            0.25
+                        };
+                    }
+                    lengths[count] = (rest.len(), *tail_scale * (syl.len() - rest.len()) as f64);
                     count += 1;
                 }
-                if !fully_spelled && !matches!(syl.as_bytes()[0], b'a' | b'e' | b'o') {
-                    lengths[count] = (1, 0.25 * (syl.len().saturating_sub(1)) as f64);
+                // Zero-initial syllables can also be abbreviated to their
+                // first letter: e.g. `ap` for `an'pai` in a mixed sentence.
+                if !fully_spelled
+                    && (!matches!(syl.as_bytes()[0], b'a' | b'e' | b'o')
+                        || (model.is_some() && syl.len() > 1))
+                {
+                    let initial_penalty = |len| {
+                        if bounded_initials {
+                            0.55
+                        } else {
+                            0.25 * (syl.len().saturating_sub(len)) as f64
+                        }
+                    };
+                    lengths[count] = (1, initial_penalty(1));
                     count += 1;
                     if (syl.starts_with("zh") || syl.starts_with("ch") || syl.starts_with("sh"))
                         && rest.starts_with(&syl[..2])
                     {
-                        lengths[count] = (2, 0.25 * (syl.len().saturating_sub(2)) as f64);
+                        lengths[count] = (2, initial_penalty(2));
                         count += 1;
                     }
                 }
                 for &(len, extra) in &lengths[..count] {
-                    if pos + len <= n {
+                    let end = pos + len;
+                    let initials =
+                        initials + usize::from(bounded_initials && len < syl.len() && end < n);
+                    if end <= n && initials <= MAX_WORD_INITIALS {
                         stack.push((
                             edge.node,
-                            skip_sep(input, pos + len),
+                            after_separator[end],
                             penalty + extra,
                             edited,
+                            initials,
                         ));
                     }
                 }
@@ -3630,48 +3842,30 @@ fn one_edit_full(typed: &str, syl: &str) -> Option<usize> {
             return Some(syl.len());
         }
     }
-    if typed.len() > syl.len() {
-        let window = &typed[..syl.len() + 1];
-        for skip in 0..window.len() {
-            let mut index = 0usize;
-            let mut matched = true;
-            for (at, &byte) in window.iter().enumerate() {
-                if at == skip {
-                    continue;
-                }
-                if index >= syl.len() || byte != syl[index] {
-                    matched = false;
-                    break;
-                }
-                index += 1;
-            }
-            if matched && index == syl.len() {
-                return Some(window.len());
-            }
+    if let Some(window) = typed.get(..syl.len() + 1) {
+        if matches_with_extra(syl, window) {
+            return Some(window.len());
         }
     }
     if syl.len() >= 2 && typed.len() >= syl.len() - 1 {
         let need = syl.len() - 1;
-        let window = &typed[..need];
-        for skip in 0..syl.len() {
-            let mut index = 0usize;
-            let mut matched = true;
-            for (at, &byte) in syl.iter().enumerate() {
-                if at == skip {
-                    continue;
-                }
-                if index >= window.len() || window[index] != byte {
-                    matched = false;
-                    break;
-                }
-                index += 1;
-            }
-            if matched && index == need {
-                return Some(need);
-            }
+        if matches_with_extra(&typed[..need], syl) {
+            return Some(need);
         }
     }
     None
+}
+
+/// With exactly one extra byte, any valid deletion can be moved right over
+/// equal bytes up to the first mismatch, or to the end if the prefix agrees.
+fn matches_with_extra(shorter: &[u8], longer: &[u8]) -> bool {
+    debug_assert_eq!(shorter.len() + 1, longer.len());
+    let end = shorter
+        .iter()
+        .zip(longer)
+        .position(|(a, b)| a != b)
+        .unwrap_or(shorter.len());
+    shorter[end..] == longer[end + 1..]
 }
 
 /// The typed letters are a near-miss prefix of `syl` and stop one letter
@@ -4359,6 +4553,23 @@ mod sentence_completion_tests {
         assert!(
             with < without - 1.0,
             "different token histories were merged: {with}/{without}"
+        );
+    }
+
+    #[test]
+    #[cfg(waypinyin_full_lexicon)]
+    fn mixed_sentences_can_abbreviate_zero_initial_syllables() {
+        let lex = Lexicon::load().with_test_model();
+        let raw = "womenapmingtiankaihui";
+        let rows = choices(raw, &lex);
+        assert!(
+            rows.iter().take(5).any(|choice| {
+                choice.word == "我们安排明天开会"
+                    && choice.reading == "wo'men'an'pai'ming'tian'kai'hui"
+                    && choice.span == raw.len()
+            }),
+            "{:?}",
+            rows.iter().take(5).collect::<Vec<_>>()
         );
     }
 

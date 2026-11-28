@@ -84,19 +84,28 @@ impl LanguageModel {
             if line.len() > 128 {
                 return Err("oversized model record".into());
             }
-            let fields: Vec<_> = line.split('\t').collect();
-            if fields.len() != 5 {
+            let mut fields = line.split('\t');
+            let kind = fields.next().unwrap_or_default();
+            let mut key = [0; 3];
+            for part in &mut key {
+                *part = fields
+                    .next()
+                    .ok_or("invalid model record")?
+                    .parse()
+                    .map_err(|_| "invalid model key")?;
+            }
+            let weight: f64 = fields
+                .next()
+                .ok_or("invalid model record")?
+                .parse()
+                .map_err(|_| "invalid model weight")?;
+            if fields.next().is_some() {
                 return Err("invalid model record".into());
             }
-            let mut key = [0; 3];
-            for i in 0..3 {
-                key[i] = fields[i + 1].parse().map_err(|_| "invalid model key")?;
-            }
-            let weight: f64 = fields[4].parse().map_err(|_| "invalid model weight")?;
             if !weight.is_finite() || !(-8.0..=20.0).contains(&weight) {
                 return Err("invalid model weight".into());
             }
-            if fields[0] == "U" {
+            if kind == "U" {
                 if key[0] != 0
                     || key[1] != 0
                     || !(0.0..=20.0).contains(&weight)
@@ -109,10 +118,10 @@ impl LanguageModel {
             if weight > 8.0 {
                 return Err("invalid transition weight".into());
             }
-            if fields[0] == "W" && key[2] != 0 {
+            if kind == "W" && key[2] != 0 {
                 model.tokens.insert(key[2]);
             }
-            let table = match fields[0] {
+            let table = match kind {
                 "C" => &mut model.chars,
                 "W" => &mut model.words,
                 _ => return Err("unknown model table".into()),
@@ -124,7 +133,40 @@ impl LanguageModel {
         if model.chars.is_empty() && model.words.is_empty() && model.unigrams.is_empty() {
             return Err("empty model".into());
         }
+        model.add_usage_examples(
+            include_str!("../data/ranking-examples.txt")
+                .lines()
+                .filter(|line| !line.starts_with('#')),
+        );
         Ok(model)
+    }
+
+    fn add_usage_examples<'a>(&mut self, examples: impl Iterator<Item = &'a str>) {
+        let mut counts: FxHashMap<[u64; 3], u32> = FxHashMap::default();
+        for line in examples {
+            let mut previous = [0; 2];
+            for ch in line.chars().map(u64::from) {
+                if previous[1] != 0 {
+                    *counts.entry([0, previous[1], ch]).or_default() += 1;
+                }
+                if previous[0] != 0 {
+                    *counts.entry([previous[0], previous[1], ch]).or_default() += 1;
+                }
+                previous = [previous[1], ch];
+            }
+        }
+        // Compute against the original model before changing its backoff
+        // table. Positive trigrams can supply evidence even when pruned from
+        // the original corpus. The keypress path keeps its existing lookups.
+        let additions: Vec<_> = counts
+            .into_iter()
+            .map(|(key @ [a, b, c], count)| {
+                let gain = Self::gain(&self.chars, [a, b], c);
+                let scale = if a == 0 { 1.1 } else { 4.0 };
+                (key, gain + scale * f64::from(count).ln_1p().min(1.5))
+            })
+            .collect();
+        self.chars.extend(additions);
     }
 
     pub(crate) fn token(word: &str) -> u64 {
@@ -132,14 +174,16 @@ impl LanguageModel {
     }
 
     pub(crate) fn history(&self, text: &str) -> ([u64; 2], [u64; 2]) {
-        let chars: Vec<_> = text.chars().collect();
+        let chars: Vec<_> = text.char_indices().collect();
+        let offset = |index: usize| chars.get(index).map_or(text.len(), |&(offset, _)| offset);
         let mut words = [0; 2];
         let mut at = 0;
         while at < chars.len() {
             let mut next = at + 1;
-            let mut token = Self::token(&chars[at].to_string());
+            let start = offset(at);
+            let mut token = Self::token(&text[start..offset(next)]);
             for end in (at + 1..=(at + 8).min(chars.len())).rev() {
-                let candidate = Self::token(&chars[at..end].iter().collect::<String>());
+                let candidate = Self::token(&text[start..offset(end)]);
                 if self.tokens.contains(&candidate) {
                     next = end;
                     token = candidate;
@@ -150,7 +194,7 @@ impl LanguageModel {
             at = next;
         }
         let mut tail = [0; 2];
-        for ch in chars {
+        for (_, ch) in chars.into_iter().rev().take(2).rev() {
             tail = [tail[1], ch as u64];
         }
         (tail, words)
@@ -161,7 +205,7 @@ impl LanguageModel {
         self.bonus_features(chars, words, self.features(text))
     }
 
-    fn char_bonus(&self, previous: [u64; 2], c: u64) -> f64 {
+    pub(crate) fn char_bonus(&self, previous: [u64; 2], c: u64) -> f64 {
         let gain = Self::gain(&self.chars, previous, c);
         // Sparse external counts must not turn an established conversational
         // pair into negative evidence simply because its trigram was pruned.

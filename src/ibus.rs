@@ -145,17 +145,19 @@ impl Lookup {
 /// The caret stays on the same raw letter the user is editing.
 fn displayed_preedit(view: &View) -> (String, u32) {
     let span = view.spans.get(view.cursor).copied().unwrap_or(0);
-    let letters: String = view.reading.chars().filter(|ch| *ch != '\'').collect();
     let raw_caret = view.caret.min(view.preedit.len());
-    let aligned = !letters.is_empty()
-        && span > 0
-        && letters.len() == span
-        && view.preedit.len() >= span
-        && view.preedit.as_bytes()[..span] == *letters.as_bytes();
+    let aligned = span > 0
+        && view.preedit.as_bytes().get(..span).is_some_and(|typed| {
+            view.reading
+                .bytes()
+                .filter(|&b| b != b'\'')
+                .eq(typed.iter().copied())
+        });
     if !aligned {
         return (view.preedit.clone(), raw_caret as u32);
     }
-    let mut shown = view.reading.clone();
+    let mut shown = String::with_capacity(view.reading.len() + view.preedit.len() - span);
+    shown.push_str(&view.reading);
     shown.push_str(&view.preedit[span..]);
     let cursor = if raw_caret <= span {
         display_caret(&view.reading, raw_caret)
@@ -166,27 +168,23 @@ fn displayed_preedit(view: &View) -> (String, u32) {
 }
 
 fn display_caret(reading: &str, raw_caret: usize) -> usize {
-    let chars: Vec<char> = reading.chars().collect();
+    let mut chars = reading.chars().peekable();
     let mut raw = 0usize;
     let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] == '\'' {
-            index += 1;
+    while let Some(ch) = chars.next() {
+        index += 1;
+        if ch == '\'' {
             continue;
         }
         if raw == raw_caret {
-            return index;
+            return index - 1;
         }
         raw += 1;
-        index += 1;
         if raw == raw_caret {
-            if chars.get(index) == Some(&'\'') {
-                return index + 1;
-            }
-            return index;
+            return index + usize::from(chars.peek() == Some(&'\''));
         }
     }
-    chars.len()
+    index
 }
 
 struct Factory {

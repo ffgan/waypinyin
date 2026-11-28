@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Reduce input latency by reusing sentence-search scores, repair matches and
+  beam storage. Avoid scanning the whole learning dictionary on each commit
+  and reduce allocations when IBus reads context or updates the preedit.
+
 - Learn repeated candidate corrections and assembled phrases for the exact
   spelling used, including initials and mixed Pinyin. Remember confirmed
   preferences across restarts, with expiration and Ctrl-number removal.

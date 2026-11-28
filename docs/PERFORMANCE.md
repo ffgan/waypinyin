@@ -1,6 +1,57 @@
 # Linux performance
 
-Current-version comprehensive measurements (seven runs per scenario, including
+## Input latency with the offline model, 2026-11-21
+
+The baseline is `d0e6ca9`, the previous installed version. Both release builds
+used the same full dictionary and context model byte for byte. Each benchmark
+used isolated settings and learning data. The figures below are medians of
+three paired per-process P95s, with the before/after order reversed in the
+second pair. These measurements cover key handling and private IBus routing.
+Desktop rendering and physical keyboard latency were outside the timed paths.
+
+- Core sentence keys improved from 1.948 to 1.850 ms, editing from 1.316 to
+  1.236 ms, and sentence keys with 64 characters of context from 4.216 to
+  3.949 ms. Core short keys moved from 0.128 to 0.134 ms.
+- With broad CPU affinity, routed short keys improved from 0.765 to 0.610 ms,
+  sentence keys from 2.400 to 2.283 ms, and editing from 0.430 to 0.346 ms.
+  With 3,990 synthetic learning entries, routed commit P95 fell from 1.874 to
+  0.580 ms. The separate two-CPU routed runs showed substantially more
+  scheduling variation and are preserved alongside the broader-affinity runs.
+
+- In the 128-letter stress groups, abbreviation P95 fell from 46.36 to
+  41.12 ms, invalid input from 21.70 to 17.76 ms, and full Pinyin from
+  0.645 to 0.501 ms. Repeated `sh` improved from 53.42 to 51.46 ms
+  and remains the largest sustained tail in these tests.
+
+The search retains the same traversal budgets and scoring. It reuses repair
+matches, word costs and beam buffers, and charges memoized failed syllable
+paths against the original traversal budget. A bounded snapshot caches older
+learning data for speculative preload hints. Live preferences and journal
+writes continue to update as each candidate is confirmed. Context processing
+and IBus preedit formatting use fewer temporary strings.
+
+The 1,800 expanded quality cases returned identical first-five candidate
+sequences. All 7,564 core trace lines and 6,031 routed IBus display, commit and
+reply trace lines matched, including paging and edits. The new build also passed
+the long-sentence personalization, surrounding-text and 100-engine lifecycle
+IBus checks.
+
+Compare two saved release builds using `scripts/compare_latency.py`. Each
+directory must contain `waypinyin`, `input_latency`, `context_latency`,
+`stress_latency`, and `ibus_latency`. Put `lexicon.lm` alongside the shared
+`lexicon.bin` to enable the context model in both versions.
+
+```sh
+python3 scripts/compare_latency.py --before /path/to/before --after /path/to/after \
+  --image /path/to/lexicon.bin --output build/latency-recheck --runs 3
+```
+
+Local raw runs, workload medians and equivalence records are under
+`build/latency-2026-11-21/`.
+
+## Earlier benchmarks
+
+The comprehensive measurements (seven runs per scenario, including
 private IBus routing, long-input stress/CPU diagnosis, loading, import-file
 scaling and engine memory) are in the
 [2026-11-17 benchmark report](BENCHMARK-2026-11-17.md). This establishes a fresh

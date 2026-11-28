@@ -40,7 +40,7 @@ def process(command, group=False, **kwargs):
             child.wait(timeout=5)
 
 
-def run(engine, probe, image, mode, diagnostic=False, routed=False, observe=None):
+def run(engine, probe, image, mode, diagnostic=False, routed=False, observe=None, journal_seed=None):
     with tempfile.TemporaryDirectory(prefix="waypinyin-ibus-") as temporary:
         root = Path(temporary)
         env = dict(os.environ, WAYPINYIN_LEXICON=str(image),
@@ -62,6 +62,8 @@ def run(engine, probe, image, mode, diagnostic=False, routed=False, observe=None
         (root / "data/waypinyin").mkdir(parents=True)
         journal = root / "data/waypinyin/user.txt"
         journal.touch(mode=0o600)
+        if journal_seed is not None:
+            journal.write_bytes(journal_seed)
         # No service directories: the disposable bus cannot activate desktop
         # portals, GVfs or other services from the user's normal session.
         config = root / "bus.conf"
