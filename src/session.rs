@@ -10,20 +10,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub(crate) const PAGE_SIZE: usize = 5;
-const RELEASE_MASK: u32 = 1 << 30;
-const CONTROL_MASK: u32 = 1 << 2;
-const MOD1_MASK: u32 = 1 << 3;
-const SUPER_MASK: u32 = 1 << 26;
+pub(crate) const RELEASE_MASK: u32 = 1 << 30;
+pub(crate) const CONTROL_MASK: u32 = 1 << 2;
+pub(crate) const MOD1_MASK: u32 = 1 << 3;
+pub(crate) const SUPER_MASK: u32 = 1 << 26;
 const KEY_BACKSPACE: u32 = 0xff08;
-const KEY_RETURN: u32 = 0xff0d;
-const KEY_ESCAPE: u32 = 0xff1b;
-const KEY_KP_ENTER: u32 = 0xff8d;
+pub(crate) const KEY_RETURN: u32 = 0xff0d;
+pub(crate) const KEY_ESCAPE: u32 = 0xff1b;
+pub(crate) const KEY_KP_ENTER: u32 = 0xff8d;
 const KEY_LEFT: u32 = 0xff51;
-const KEY_UP: u32 = 0xff52;
+pub(crate) const KEY_UP: u32 = 0xff52;
 const KEY_RIGHT: u32 = 0xff53;
-const KEY_DOWN: u32 = 0xff54;
-const KEY_PAGE_UP: u32 = 0xff55;
-const KEY_PAGE_DOWN: u32 = 0xff56;
+pub(crate) const KEY_DOWN: u32 = 0xff54;
+pub(crate) const KEY_PAGE_UP: u32 = 0xff55;
+pub(crate) const KEY_PAGE_DOWN: u32 = 0xff56;
 const KEY_SPACE: u32 = 0x20;
 const KEY_MINUS: u32 = 0x2d;
 const KEY_EQUAL: u32 = 0x3d;
@@ -1131,6 +1131,17 @@ impl Session {
         self.learning_enabled
     }
 
+    pub(crate) fn clipboard_shortcut(&mut self) -> Option<char> {
+        if !self.raw.is_empty() || self.associating || !self.learning_enabled {
+            return None;
+        }
+        self.refresh_preferences();
+        let prefs = self.lexicon.preferences;
+        prefs
+            .clipboard_history
+            .then_some(prefs.clipboard_history_key)
+    }
+
     pub fn surrounding_enabled(&self) -> bool {
         self.can_learn() && self.lexicon.context_enabled() && self.lexicon.preferences.surrounding
     }
@@ -1583,25 +1594,29 @@ impl Session {
         }
         if self.raw.is_empty() && (0x61..=0x7a).contains(&keyval) {
             self.imported.refresh();
-            if let Some(prefs) = self
-                .preferences_source
-                .as_mut()
-                .and_then(|source| source.refresh())
-            {
-                self.lexicon = Arc::new(self.lexicon.with_preferences(prefs));
-                if !prefs.contextual || !prefs.surrounding {
-                    self.clear_ranking_context();
-                } else {
-                    self.refresh_ranking_context();
-                }
-                self.plans.clear();
-                self.invalidate();
-            }
+            self.refresh_preferences();
         }
         if self.raw.is_empty() {
             return self.handle_idle(keyval);
         }
         self.handle_composing(keyval)
+    }
+
+    fn refresh_preferences(&mut self) {
+        if let Some(prefs) = self
+            .preferences_source
+            .as_mut()
+            .and_then(|source| source.refresh())
+        {
+            self.lexicon = Arc::new(self.lexicon.with_preferences(prefs));
+            if !prefs.contextual || !prefs.surrounding {
+                self.clear_ranking_context();
+            } else {
+                self.refresh_ranking_context();
+            }
+            self.plans.clear();
+            self.invalidate();
+        }
     }
 
     fn forget_chord(&mut self, keyval: u32) -> Effect {
@@ -2087,7 +2102,7 @@ fn bare(word: String, span: usize) -> Choice {
     }
 }
 
-fn page_digit(keyval: u32) -> Option<usize> {
+pub(crate) fn page_digit(keyval: u32) -> Option<usize> {
     if !(0x31..=0x39).contains(&keyval) {
         return None;
     }

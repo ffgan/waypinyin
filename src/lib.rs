@@ -1,6 +1,7 @@
 //! Pinyin input method. [`session`] owns the composition, [`lexicon`] ranks
-//! candidates, and [`ibus`] only translates [`session::Effect`] onto the bus.
+//! candidates, and [`ibus`] presents both pinyin and clipboard candidates.
 
+mod clipboard;
 pub(crate) mod ibus;
 #[allow(dead_code)]
 pub(crate) mod image;
@@ -8,6 +9,7 @@ mod language_model;
 mod latency;
 pub(crate) mod lexicon;
 pub(crate) mod session;
+pub mod wayland;
 
 pub use lexicon::{suggest, Lexicon};
 pub use session::{Effect, Session, UserDict, View};

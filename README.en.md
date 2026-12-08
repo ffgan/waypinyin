@@ -25,12 +25,22 @@ redistribution.** See
 [data/NOTICE](data/NOTICE), [data/sources.json](data/sources.json) and
 [release blockers](docs/RELEASE.md).
 
+## Native Wayland on COSMIC
+
+Run `waypinyin --wayland` inside the COSMIC session. This mode connects via
+Wayland input-method-v2 and virtual-keyboard without an IBus daemon.
+Use `Ctrl+Space` to toggle Pinyin and direct keyboard input, then Space or a
+number key to select a candidate. The same lexicon, personal vocabulary and
+Pinyin preferences apply. The candidate window uses `fc-match` and a Chinese
+font. After testing in your applications, add the same command to COSMIC autostart.
+
 ## Build and install
 
 Requires Rust 1.89.0 (the currently tested minimum), Cargo, Python 3.11+, GNU make,
 a C compiler/linker and development packages for Fontconfig and the GUI stack.
-Runtime requires IBus, a Wayland or X11 desktop, OpenGL/EGL, Fontconfig and a
-Chinese font (for example Noto CJK). The file picker uses the desktop portal.
+Runtime requires a Wayland or X11 desktop, OpenGL/EGL, Fontconfig and a
+Chinese font (for example Noto CJK). IBus mode also requires IBus. The file
+picker uses the desktop portal.
 
 ```sh
 make build
@@ -86,6 +96,13 @@ Validation: [docs/VALIDATION.md](docs/VALIDATION.md).
 Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). Packaging:
 [docs/PACKAGING.md](docs/PACKAGING.md). Security: [SECURITY.md](SECURITY.md).
 
+## Clipboard history
+
+Enable clipboard tracking in GPaste 51.0 or a version with the compatible `org.gnome.GPaste3` interface. Then open `waypinyin --settings`, check “剪贴板历史（GPaste）” under input preferences, and save. The feature is off by default. With no pinyin composition active, press `Ctrl+Alt+V` to open the history. You can change the letter in settings. [GPaste installation](https://github.com/Keruspe/GPaste/tree/v51.0#installation)
+
+Select with `1` through `5`, the arrow keys and Enter, or the mouse. Use Page Up and Page Down to change pages and Escape to close. The list shows up to 20 recent plain-text entries of at most 64 KiB each. Selecting an entry inserts the original text with its whitespace intact. If GPaste is unavailable or returns no eligible entries, no list appears.
+
+Waypinyin reads history on demand and discards its snapshot when the list closes. It inserts text directly without learning it or replacing the system clipboard. GPaste manages history retention and deletion. History is unavailable in password, PIN, private, and hidden fields.
 
 ## Optional offline context model
 

@@ -1,11 +1,15 @@
 //! IBus adapter. It turns a [`crate::session::Effect`] into bus signals and
-//! does not choose candidates or edit the composition.
+//! presents the clipboard history for the currently focused input context.
 
+use crate::clipboard::{self, History};
 use crate::lexicon::Lexicon;
-use crate::session::View;
-use crate::session::{Effect, Session, UserDict};
+use crate::session::{
+    page_digit, Effect, Session, UserDict, View, CONTROL_MASK, KEY_DOWN, KEY_ESCAPE, KEY_KP_ENTER,
+    KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_RETURN, KEY_UP, MOD1_MASK, RELEASE_MASK, SUPER_MASK,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use tokio::task::JoinHandle;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{Array, Dict, OwnedObjectPath, Signature, StructureBuilder, Value as Variant};
 use zbus::{connection::Builder, fdo, interface, Connection};
@@ -192,8 +196,17 @@ struct Factory {
     next_id: AtomicU64,
 }
 
+#[derive(Default)]
+enum Clipboard {
+    #[default]
+    Closed,
+    Loading(JoinHandle<()>),
+    Open(History),
+}
+
 struct Engine {
     session: Session,
+    clipboard: Clipboard,
     capabilities: u32,
     focused: bool,
     content_type: (u32, u32),
@@ -202,6 +215,12 @@ struct Engine {
     latency: Option<crate::latency::Latency>,
     /// Absolute index of the first candidate in the published page.
     page_at: usize,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.close_clipboard();
+    }
 }
 
 /// IBus destroys an engine through its base Service interface, not Engine.
@@ -240,6 +259,7 @@ impl Factory {
             .map_err(|err| fdo::Error::Failed(err.to_string()))?;
         let engine = Engine {
             session: Session::with_user(Arc::clone(&self.lexicon), UserDict::load()),
+            clipboard: Clipboard::Closed,
             capabilities: 0,
             focused: false,
             content_type: (0, 0),
@@ -276,6 +296,9 @@ impl Engine {
     ) -> fdo::Result<bool> {
         let started = self.latency.as_ref().map(|_| std::time::Instant::now());
         let was_surrounding = self.active_surrounding_text();
+        if let Some(handled) = self.clipboard_key(&emitter, keyval, state).await? {
+            return Ok(handled);
+        }
         let effect = self.session.handle(keyval, state);
         if !was_surrounding && self.active_surrounding_text() {
             Self::require_surrounding_text(&emitter)
@@ -326,6 +349,9 @@ impl Engine {
         _button: u32,
         state: u32,
     ) -> fdo::Result<()> {
+        if matches!(self.clipboard, Clipboard::Open(_)) {
+            return self.commit_clipboard(&emitter, Some(index as usize)).await;
+        }
         let effect = self.session.pick(self.page_at + index as usize);
         if let effect @ Effect::Commit { .. } = effect {
             self.show(&emitter, effect).await?;
@@ -338,6 +364,7 @@ impl Engine {
         &mut self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
+        self.dismiss_clipboard(&emitter).await?;
         self.session.clear_ranking_context();
         self.focused = true;
         self.session.preload();
@@ -363,6 +390,7 @@ impl Engine {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
         self.focused = false;
+        self.close_clipboard();
         let effect = self.session.commit_preedit();
         self.session.clear_ranking_context();
         self.show(&emitter, effect).await
@@ -380,6 +408,7 @@ impl Engine {
         &mut self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
+        self.close_clipboard();
         let effect = self.session.reset();
         self.show(&emitter, effect).await
     }
@@ -400,6 +429,7 @@ impl Engine {
         &mut self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
+        self.close_clipboard();
         let effect = self.session.reset();
         self.show(&emitter, effect).await
     }
@@ -408,32 +438,28 @@ impl Engine {
         &mut self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        let effect = self.session.page(-1);
-        self.show(&emitter, effect).await
+        self.page_candidates(&emitter, -1).await
     }
 
     async fn page_down(
         &mut self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        let effect = self.session.page(1);
-        self.show(&emitter, effect).await
+        self.page_candidates(&emitter, 1).await
     }
 
     async fn cursor_up(
         &mut self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        let effect = self.session.page(-1);
-        self.show(&emitter, effect).await
+        self.page_candidates(&emitter, -1).await
     }
 
     async fn cursor_down(
         &mut self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        let effect = self.session.page(1);
-        self.show(&emitter, effect).await
+        self.page_candidates(&emitter, 1).await
     }
 
     async fn set_surrounding_text(
@@ -453,7 +479,7 @@ impl Engine {
         } else {
             self.session.clear_ranking_context();
         }
-        if self.focused {
+        if self.focused && !matches!(self.clipboard, Clipboard::Open(_)) {
             let view = self.session.view();
             self.show(&emitter, Effect::Update(view)).await?;
         }
@@ -492,7 +518,7 @@ impl Engine {
                 .await
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
         }
-        if self.focused {
+        if self.focused && !matches!(self.clipboard, Clipboard::Open(_)) {
             let view = self.session.view();
             self.show(&emitter, Effect::Update(view)).await?;
         }
@@ -529,6 +555,143 @@ impl Engine {
         let private =
             matches!(content_type.0, 8 | 9) || content_type.1 & ((1 << 11) | (1 << 12)) != 0;
         self.session.set_learning_enabled(!private);
+        if private {
+            self.close_clipboard();
+        }
+    }
+
+    fn close_clipboard(&mut self) -> bool {
+        match std::mem::take(&mut self.clipboard) {
+            Clipboard::Loading(task) => task.abort(),
+            Clipboard::Open(_) => return true,
+            Clipboard::Closed => (),
+        }
+        false
+    }
+
+    async fn dismiss_clipboard(&mut self, emitter: &SignalEmitter<'_>) -> fdo::Result<()> {
+        if self.close_clipboard() {
+            let view = self.session.view();
+            self.publish(emitter, &view).await?;
+        }
+        Ok(())
+    }
+
+    fn request_clipboard(&mut self, emitter: &SignalEmitter<'_>, letter: char) {
+        let conn = emitter.connection().clone();
+        let path = emitter.path().to_owned();
+        self.clipboard = Clipboard::Loading(tokio::spawn(async move {
+            let text = clipboard::recent_text().await;
+            let Ok(interface) = conn.object_server().interface::<_, Engine>(path).await else {
+                return;
+            };
+            let mut engine = interface.get_mut().await;
+            // The engine lock serializes this with key, focus and privacy changes.
+            // Closing while the read is pending aborts this task.
+            engine.clipboard = Clipboard::Closed;
+            if !text.is_empty()
+                && engine.focused
+                && engine.session.clipboard_shortcut() == Some(letter)
+            {
+                let history = History::new(text);
+                if engine
+                    .publish(interface.signal_emitter(), &history.view)
+                    .await
+                    .is_ok()
+                {
+                    engine.clipboard = Clipboard::Open(history);
+                }
+            }
+        }));
+    }
+
+    async fn clipboard_key(
+        &mut self,
+        emitter: &SignalEmitter<'_>,
+        keyval: u32,
+        state: u32,
+    ) -> fdo::Result<Option<bool>> {
+        // Ignore lock bits such as Caps Lock and Num Lock.
+        const MODIFIERS: u32 = 1 | CONTROL_MASK | MOD1_MASK | SUPER_MASK | (1 << 27) | (1 << 28);
+        if state & RELEASE_MASK != 0 || matches!(keyval, 0xffe1..=0xffee | 0xfe03 | 0xfe11) {
+            return Ok(None);
+        }
+        let modifiers = state & MODIFIERS;
+        if self.focused && modifiers == (CONTROL_MASK | MOD1_MASK) {
+            if let Some(letter) = char::from_u32(keyval)
+                .filter(char::is_ascii_alphabetic)
+                .map(|letter| letter.to_ascii_lowercase())
+                .filter(|letter| self.session.clipboard_shortcut() == Some(*letter))
+            {
+                if matches!(self.clipboard, Clipboard::Closed) {
+                    self.request_clipboard(emitter, letter);
+                } else {
+                    self.dismiss_clipboard(emitter).await?;
+                }
+                return Ok(Some(true));
+            }
+        }
+        if matches!(self.clipboard, Clipboard::Closed) {
+            return Ok(None);
+        }
+        if modifiers == 0 && keyval == KEY_ESCAPE {
+            self.dismiss_clipboard(emitter).await?;
+            return Ok(Some(true));
+        }
+        match (&mut self.clipboard, modifiers, keyval) {
+            (Clipboard::Open(_), 0, KEY_RETURN | KEY_KP_ENTER) => {
+                self.commit_clipboard(emitter, None).await?;
+            }
+            (Clipboard::Open(history), 0, KEY_UP | KEY_DOWN) => {
+                history.move_cursor(if keyval == KEY_UP { -1 } else { 1 });
+                let view = history.view.clone();
+                self.publish(emitter, &view).await?;
+            }
+            (Clipboard::Open(_), 0, KEY_PAGE_UP | KEY_PAGE_DOWN) => {
+                self.page_candidates(emitter, if keyval == KEY_PAGE_UP { -1 } else { 1 })
+                    .await?;
+            }
+            (Clipboard::Open(_), 0, _) if page_digit(keyval).is_some() => {
+                self.commit_clipboard(emitter, page_digit(keyval)).await?;
+            }
+            _ => {
+                self.dismiss_clipboard(emitter).await?;
+                return Ok(None);
+            }
+        }
+        Ok(Some(true))
+    }
+
+    async fn page_candidates(
+        &mut self,
+        emitter: &SignalEmitter<'_>,
+        direction: isize,
+    ) -> fdo::Result<()> {
+        if let Clipboard::Open(history) = &mut self.clipboard {
+            history.page(direction);
+            let view = history.view.clone();
+            self.publish(emitter, &view).await
+        } else {
+            let effect = self.session.page(direction);
+            self.show(emitter, effect).await
+        }
+    }
+
+    async fn commit_clipboard(
+        &mut self,
+        emitter: &SignalEmitter<'_>,
+        slot: Option<usize>,
+    ) -> fdo::Result<()> {
+        let Clipboard::Open(history) = &self.clipboard else {
+            return Ok(());
+        };
+        let Some(text) = history.selected(slot) else {
+            return Ok(());
+        };
+        self.close_clipboard();
+        self.session.clear();
+        let next = self.session.view();
+        self.show(emitter, Effect::Commit { text, next }).await
     }
     async fn publish(&mut self, emitter: &SignalEmitter<'_>, view: &View) -> fdo::Result<()> {
         let (start, cursor, page) = page_window(view);
@@ -712,6 +875,7 @@ mod sig_tests {
     fn password_pin_private_and_hidden_content_types_disable_learning() {
         let mut engine = Engine {
             capabilities: 0,
+            clipboard: Clipboard::Closed,
             session: Session::with_preferences(
                 Arc::new(Lexicon::load()),
                 UserDict::default(),

@@ -41,13 +41,31 @@ impl eframe::App for Settings {
                     ui.checkbox(&mut self.preferences.groups[i], *label);
                 }
             });
+            ui.checkbox(
+                &mut self.preferences.clipboard_history,
+                "剪贴板历史（GPaste）",
+            );
+            ui.add_enabled_ui(self.preferences.clipboard_history, |ui| {
+                let key = &mut self.preferences.clipboard_history_key;
+                egui::ComboBox::from_label("剪贴板历史快捷键")
+                    .selected_text(format!("Ctrl+Alt+{}", key.to_ascii_uppercase()))
+                    .show_ui(ui, |ui| {
+                        for letter in 'a'..='z' {
+                            ui.selectable_value(
+                                key,
+                                letter,
+                                format!("Ctrl+Alt+{}", letter.to_ascii_uppercase()),
+                            );
+                        }
+                    });
+            });
             ui.horizontal(|ui| {
                 if ui.button("恢复默认").clicked() {
                     self.preferences = Default::default();
                 }
                 if ui.button("保存输入设置").clicked() {
                     self.message = match self.preferences.save() {
-                        Ok(()) => "已保存，下一次开始输入时生效".into(),
+                        Ok(()) => "已保存，下次开始输入或按剪贴板历史快捷键时生效".into(),
                         Err(e) => e,
                     };
                 }

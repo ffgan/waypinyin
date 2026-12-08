@@ -19,7 +19,8 @@ bundled-fonts = ["eframe/default_fonts"]
 [dependencies]
 libc = "0.2"
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 eframe = { version = "0.33", default-features = false, features = ["glow", "wayland", "x11"] }
 rfd = "0.15"
 plist = "1"
@@ -27,8 +28,13 @@ encoding_rs = "0.8"
 flate2 = "1"
 rustc-hash = "2.1.3"
 
-[dev-dependencies]
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+wayland-client = "0.31"
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+xkbcommon-dl = "0.4"
+ab_glyph = "0.2"
+calloop = { version = "0.14", features = ["signals"] }
+calloop-wayland-source = "0.4"
+
 
 [profile.dev.build-override]
 opt-level = 3

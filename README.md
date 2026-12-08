@@ -15,7 +15,7 @@
 ## 标准安装
 
 需要 Rust 1.89.0（当前验证的最低版本）、Cargo、Python 3.11+、GNU make、C 编译工具和 Fontconfig 开发包。
-运行需要 IBus、Wayland/X11、OpenGL/EGL、Fontconfig 及中文字体；文件选择依赖桌面 portal。
+运行需要 Wayland/X11、OpenGL/EGL、Fontconfig 及中文字体。IBus 模式另需 IBus。文件选择依赖桌面 portal。
 
 ```sh
 make build
@@ -36,6 +36,14 @@ make install PREFIX=/usr/local DESTDIR="$PWD/build/stage"
 已安装程序从安装数据目录读取词库，不依赖源码或构建目录。
 
 [验证记录](docs/VALIDATION.md) · [打包说明](docs/PACKAGING.md) · [贡献指南](CONTRIBUTING.md) · [安全报告](SECURITY.md) · [变更记录](CHANGELOG.md)
+
+## COSMIC 原生 Wayland
+
+在 COSMIC 会话内运行 `waypinyin --wayland`。此模式使用 Wayland
+input-method-v2 和 virtual-keyboard 协议，无需运行 IBus。按 `Ctrl+Space`
+在英文直通和拼音之间切换，再用空格或数字键选词。它复用现有词库、
+用户词频和拼音偏好。候选窗口需要 `fc-match` 和一个中文字体。
+确认应用能正常输入后，可将相同命令添加为 COSMIC 登录自启项。
 
 ## 构建与词库管理
 
@@ -118,6 +126,14 @@ make install PREFIX="$HOME/.local"
 设置保存在 `$XDG_CONFIG_HOME/waypinyin/config.toml`（默认 `~/.config/waypinyin/config.toml`），下一次开始组合输入时生效。当前组合保持原设置。“恢复默认”后仍需点击保存。配置损坏时回退默认值并在标准错误中报告原因。精确快捷短语不参与模糊匹配。
 
 支持默认开启的 ou/uo 模糊音组（配置键 `ou_uo`），例如 `sou/suo`、`shou/shuo`；与 s/sh 同时开启时，这四种拼写可互相匹配。可在设置窗口独立关闭，已有配置缺少该键时采用开启默认值。
+
+## 剪贴板历史
+
+先在 GPaste 51.0 或兼容 `org.gnome.GPaste3` 接口的版本中启用剪贴板记录，再在 `waypinyin --settings` 的“输入体验”中勾选“剪贴板历史（GPaste）”并保存。功能默认关闭。没有正在输入的拼音时，按 `Ctrl+Alt+V` 打开候选，快捷键的字母可在设置中修改。 [GPaste 安装说明](https://github.com/Keruspe/GPaste/tree/v51.0#installation)
+
+用 `1` 至 `5`、方向键和回车，或用鼠标选择条目。`Page Up` 和 `Page Down` 翻页，`Esc` 关闭。候选显示最近最多 20 条纯文本，每条最多 64 KiB，确认后保留原始换行和空格。GPaste 不可用或没有可用文本时不显示候选。
+
+Waypinyin 按需读取历史并在候选关闭时丢弃快照，选中的文本不会写入个人学习记录，也不会替换系统剪贴板。历史的保留与清理由 GPaste 管理。密码、PIN、私密和隐藏输入框中不提供历史候选。
 
 
 ## 个人学习记录与数据安全

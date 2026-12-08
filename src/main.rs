@@ -3,8 +3,15 @@ async fn main() -> zbus::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => waypinyin::run().await,
+        [arg] if arg == "--wayland" => {
+            if let Err(error) = waypinyin::wayland::run() {
+                eprintln!("waypinyin: {error}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         [arg] if arg == "--help" || arg == "-h" => {
-            println!("Waypinyin {}\n\nUsage: waypinyin [--settings | --check-data | --help | --version]\n\nWithout arguments, serve as an IBus engine.\n  --settings  Open input and dictionary settings\n  --check-data Validate the installed lexicon without a display or IBus\n  --help      Show this help\n  --version   Show version", env!("CARGO_PKG_VERSION"));
+            println!("Waypinyin {}\n\nUsage: waypinyin [--wayland | --settings | --check-data | --help | --version]\n\nWithout arguments, serve as an IBus engine.\n  --wayland   Run as a native Wayland input method (Ctrl+Space toggles Pinyin)\n  --settings  Open input and dictionary settings\n  --check-data Validate the installed lexicon without a display or IBus\n  --help      Show this help\n  --version   Show version", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         [arg] if arg == "--version" || arg == "-V" => {

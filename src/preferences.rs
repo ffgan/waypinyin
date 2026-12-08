@@ -6,6 +6,8 @@ pub struct InputPreferences {
     pub enabled: bool,
     pub contextual: bool,
     pub surrounding: bool,
+    pub clipboard_history: bool,
+    pub clipboard_history_key: char,
     /// z/zh, c/ch, s/sh, an/ang, en/eng, in/ing, n/l, f/h, r/l, ou/uo.
     pub groups: [bool; 10],
 }
@@ -15,6 +17,8 @@ impl Default for InputPreferences {
             enabled: true,
             contextual: true,
             surrounding: true,
+            clipboard_history: false,
+            clipboard_history_key: 'v',
             groups: [
                 true, true, true, true, true, true, false, false, false, true,
             ],
@@ -59,21 +63,32 @@ impl InputPreferences {
                 continue;
             }
             let (key, value) = line.split_once('=').ok_or("无效的输入配置")?;
+            let key = key.trim();
+            if key == "clipboard_history_key" {
+                let bytes = value.trim().as_bytes();
+                out.clipboard_history_key = match bytes {
+                    [b'"', letter @ b'a'..=b'z', b'"'] => char::from(*letter),
+                    _ => return Err("剪贴板快捷键必须为小写英文字母".into()),
+                };
+                continue;
+            }
             let value = match value.trim() {
                 "true" => true,
                 "false" => false,
                 _ => return Err("输入配置必须为布尔值".into()),
             };
-            if key.trim() == "enabled" {
+            if key == "enabled" {
                 out.enabled = value;
-            } else if key.trim() == "contextual" {
+            } else if key == "contextual" {
                 out.contextual = value;
-            } else if key.trim() == "surrounding" {
+            } else if key == "surrounding" {
                 out.surrounding = value;
-            } else if let Some(i) = Self::KEYS.iter().position(|k| *k == key.trim()) {
+            } else if key == "clipboard_history" {
+                out.clipboard_history = value;
+            } else if let Some(i) = Self::KEYS.iter().position(|k| *k == key) {
                 out.groups[i] = value;
             } else {
-                return Err(format!("未知输入配置：{}", key.trim()));
+                return Err(format!("未知输入配置：{key}"));
             }
         }
         Ok(out)
@@ -86,8 +101,8 @@ impl InputPreferences {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let mut text = format!("enabled = {}\n", self.enabled);
         text.push_str(&format!(
-            "contextual = {}\nsurrounding = {}\n",
-            self.contextual, self.surrounding
+            "contextual = {}\nsurrounding = {}\nclipboard_history = {}\nclipboard_history_key = \"{}\"\n",
+            self.contextual, self.surrounding, self.clipboard_history, self.clipboard_history_key
         ));
         for (key, value) in Self::KEYS.iter().zip(self.groups) {
             text.push_str(&format!("{key} = {value}\n"));
