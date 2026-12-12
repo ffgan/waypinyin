@@ -1,4 +1,4 @@
-#[tokio::main(flavor = "current_thread")]
+#[compio::main]
 async fn main() -> zbus::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {

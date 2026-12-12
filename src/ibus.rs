@@ -7,9 +7,9 @@ use crate::session::{
     page_digit, Effect, Session, UserDict, View, CONTROL_MASK, KEY_DOWN, KEY_ESCAPE, KEY_KP_ENTER,
     KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_RETURN, KEY_UP, MOD1_MASK, RELEASE_MASK, SUPER_MASK,
 };
+use compio::runtime::JoinHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use tokio::task::JoinHandle;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{Array, Dict, OwnedObjectPath, Signature, StructureBuilder, Value as Variant};
 use zbus::{connection::Builder, fdo, interface, Connection};
@@ -562,7 +562,8 @@ impl Engine {
 
     fn close_clipboard(&mut self) -> bool {
         match std::mem::take(&mut self.clipboard) {
-            Clipboard::Loading(task) => task.abort(),
+            // Dropping the handle cancels the load before it can publish.
+            Clipboard::Loading(task) => drop(task),
             Clipboard::Open(_) => return true,
             Clipboard::Closed => (),
         }
@@ -580,14 +581,14 @@ impl Engine {
     fn request_clipboard(&mut self, emitter: &SignalEmitter<'_>, letter: char) {
         let conn = emitter.connection().clone();
         let path = emitter.path().to_owned();
-        self.clipboard = Clipboard::Loading(tokio::spawn(async move {
+        self.clipboard = Clipboard::Loading(compio::runtime::spawn(async move {
             let text = clipboard::recent_text().await;
             let Ok(interface) = conn.object_server().interface::<_, Engine>(path).await else {
                 return;
             };
             let mut engine = interface.get_mut().await;
             // The engine lock serializes this with key, focus and privacy changes.
-            // Closing while the read is pending aborts this task.
+            // Closing while the read is pending drops the handle and cancels this task.
             engine.clipboard = Clipboard::Closed;
             if !text.is_empty()
                 && engine.focused
@@ -754,6 +755,21 @@ impl Engine {
     }
 }
 
+/// Keep the zbus executor on this compio thread.
+///
+/// Interface methods then run here, so a clipboard load can spawn a compio task
+/// and use compio timers. zbus 5.19 has no compio socket backend; the connection
+/// still waits on the async-io reactor.
+fn drive(connection: &Connection) {
+    let executor = connection.executor().clone();
+    compio::runtime::spawn(async move {
+        loop {
+            executor.tick().await;
+        }
+    })
+    .detach();
+}
+
 pub(crate) async fn serve() -> zbus::Result<()> {
     let Some(address) = ibus_address() else {
         eprintln!("waypinyin: IBUS_ADDRESS is not set; this program is started by ibus-daemon");
@@ -774,11 +790,14 @@ pub(crate) async fn serve() -> zbus::Result<()> {
         lexicon,
         next_id: AtomicU64::new(1),
     };
-    let _conn = Builder::address(address.as_str())?
+    let conn = Builder::address(address.as_str())?
+        .internal_executor(false)
         .name("org.freedesktop.IBus.Waypinyin")?
         .serve_at("/org/freedesktop/IBus/Factory", factory)?
         .build()
         .await?;
+    drive(&conn);
+    let _conn = conn;
     eprintln!("waypinyin: registered org.freedesktop.IBus.Waypinyin");
     std::future::pending::<()>().await;
     Ok(())

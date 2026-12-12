@@ -162,7 +162,7 @@ async fn verify(
     Ok(())
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[compio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     // A separate address is mandatory: no fallback to the user's session bus.
     let address = std::env::var("WAYPINYIN_PROBE_BUS")?;

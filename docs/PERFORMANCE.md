@@ -348,9 +348,10 @@ cached spelling plans. Changes during a composition wait for the next one.
 Release events and modifier shortcuts return before checking files.
 
 The learning journal already uses an open `O_APPEND` file and flushes buffered
-records on commits; it does not fsync on every key. The IBus connection uses the
-Tokio/zbus asynchronous event loop. The measured changes focus on dictionary
-page faults and redundant filesystem work at composition boundaries.
+records on commits; it does not fsync on every key. The IBus connection runs on
+the compio runtime, with zbus on its async-io reactor. The measured changes
+focus on dictionary page faults and redundant filesystem work at composition
+boundaries.
 
 ## Reproduce
 

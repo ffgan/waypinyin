@@ -10,7 +10,7 @@ const PREVIEW_CHARS: usize = 48;
 const TEXT_KIND: u32 = 1;
 
 pub(crate) async fn recent_text() -> Vec<String> {
-    tokio::time::timeout(Duration::from_secs(1), async {
+    compio::time::timeout(Duration::from_secs(1), async {
         let connection = Connection::session().await?;
         let reply = connection
             .call_method(

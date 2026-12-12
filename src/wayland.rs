@@ -2,6 +2,7 @@
 
 mod indicator;
 mod keyboard;
+mod mode;
 mod popup;
 
 use std::collections::HashSet;
@@ -41,7 +42,7 @@ struct Client {
     active: bool,
     focus_changed: bool,
     sensitive: bool,
-    mode: tokio::sync::watch::Sender<bool>,
+    mode: mode::Sender<bool>,
     failure: Option<Box<dyn Error>>,
     stopping: bool,
 }
@@ -73,17 +74,12 @@ pub fn run() -> Result<()> {
         &handle,
     )?;
 
-    let (mode, updates) = tokio::sync::watch::channel(false);
+    let (mode, updates) = mode::channel(false);
     if let Err(error) = std::thread::Builder::new()
         .name("waypinyin-indicator".into())
-        .spawn(move || {
-            match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime.block_on(indicator::run(updates)),
-                Err(error) => eprintln!("waypinyin: status indicator: {error}"),
-            }
+        .spawn(move || match compio::runtime::Runtime::new() {
+            Ok(runtime) => runtime.block_on(indicator::run(updates)),
+            Err(error) => eprintln!("waypinyin: status indicator: {error}"),
         })
     {
         eprintln!("waypinyin: status indicator: {error}");

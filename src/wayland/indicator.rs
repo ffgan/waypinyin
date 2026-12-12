@@ -1,6 +1,10 @@
+use std::future::Future;
+use std::task::Poll;
+
 use futures_util::StreamExt;
-use tokio::sync::watch;
 use zbus::{interface, object_server::SignalEmitter, Connection, Proxy};
+
+use super::mode;
 
 const PATH: &str = "/StatusNotifierItem";
 
@@ -101,13 +105,13 @@ impl Indicator {
     async fn new_title(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
-pub(super) async fn run(updates: watch::Receiver<bool>) {
+pub(super) async fn run(updates: mode::Receiver<bool>) {
     if let Err(error) = publish(updates).await {
         eprintln!("waypinyin: status indicator: {error}");
     }
 }
 
-async fn publish(mut updates: watch::Receiver<bool>) -> zbus::Result<()> {
+async fn publish(mut updates: mode::Receiver<bool>) -> zbus::Result<()> {
     let connection = Connection::session().await?;
     let chinese = *updates.borrow_and_update();
     connection
@@ -129,21 +133,37 @@ async fn publish(mut updates: watch::Receiver<bool>) -> zbus::Result<()> {
     register(&watcher).await;
 
     loop {
-        tokio::select! {
-            result = updates.changed() => {
-                if result.is_err() {
-                    return Ok(());
+        enum Wake<T> {
+            Mode(Result<(), ()>),
+            Owner(T),
+        }
+        let wake = {
+            let mut changed = std::pin::pin!(updates.changed());
+            let mut owner = std::pin::pin!(owners.next());
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(result) = changed.as_mut().poll(cx) {
+                    return Poll::Ready(Wake::Mode(result));
                 }
+                if let Poll::Ready(owner) = owner.as_mut().poll(cx) {
+                    return Poll::Ready(Wake::Owner(owner));
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        match wake {
+            Wake::Mode(Err(())) => return Ok(()),
+            Wake::Mode(Ok(())) => {
                 let chinese = *updates.borrow_and_update();
                 item.get_mut().await.chinese = chinese;
                 Indicator::new_icon(item.signal_emitter()).await?;
                 Indicator::new_title(item.signal_emitter()).await?;
             }
-            owner = owners.next() => match owner {
+            Wake::Owner(owner) => match owner {
                 Some(Some(_)) => register(&watcher).await,
                 Some(None) => {}
                 None => return Ok(()),
-            }
+            },
         }
     }
 }
