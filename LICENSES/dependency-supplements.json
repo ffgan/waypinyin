@@ -86,5 +86,74 @@
     "packages": {
       "profiling": "1.0.18"
     }
+  },
+  "compio-0.17.0": {
+    "commit": "8c2d405ae4620b046177dc6a3f9f3ca9fafc29e4",
+    "evidence": [
+      {
+        "url": "https://raw.githubusercontent.com/compio-rs/compio/8c2d405ae4620b046177dc6a3f9f3ca9fafc29e4/LICENSE",
+        "sha256": "386a2583a79c7f1381ea0ac18a3bf488d92ee71514535cdba3f0b6e2a1920aa2",
+        "local_path": "LICENSES/dependencies/compio/LICENSE"
+      }
+    ],
+    "packages": {
+      "compio": "0.17.0",
+      "compio-driver": "0.10.0",
+      "compio-fs": "0.10.0",
+      "compio-io": "0.8.4",
+      "compio-net": "0.10.0"
+    }
+  },
+  "compio-buf-0.7.2": {
+    "commit": "e440893d240720a04bc795b786f887851db4e067",
+    "evidence": [
+      {
+        "url": "https://raw.githubusercontent.com/compio-rs/compio/e440893d240720a04bc795b786f887851db4e067/LICENSE",
+        "sha256": "386a2583a79c7f1381ea0ac18a3bf488d92ee71514535cdba3f0b6e2a1920aa2",
+        "local_path": "LICENSES/dependencies/compio/LICENSE"
+      }
+    ],
+    "packages": {
+      "compio-buf": "0.7.2"
+    }
+  },
+  "compio-log-0.1.0": {
+    "commit": "87c26ba71e5a71f9fd37a666ccee97237c2dc0d5",
+    "evidence": [
+      {
+        "url": "https://raw.githubusercontent.com/compio-rs/compio/87c26ba71e5a71f9fd37a666ccee97237c2dc0d5/LICENSE",
+        "sha256": "386a2583a79c7f1381ea0ac18a3bf488d92ee71514535cdba3f0b6e2a1920aa2",
+        "local_path": "LICENSES/dependencies/compio/LICENSE"
+      }
+    ],
+    "packages": {
+      "compio-log": "0.1.0"
+    }
+  },
+  "compio-macros-0.1.2": {
+    "commit": "c01fa759e623d0056fcc8f3fea6b90f751011611",
+    "evidence": [
+      {
+        "url": "https://raw.githubusercontent.com/compio-rs/compio/c01fa759e623d0056fcc8f3fea6b90f751011611/LICENSE",
+        "sha256": "386a2583a79c7f1381ea0ac18a3bf488d92ee71514535cdba3f0b6e2a1920aa2",
+        "local_path": "LICENSES/dependencies/compio/LICENSE"
+      }
+    ],
+    "packages": {
+      "compio-macros": "0.1.2"
+    }
+  },
+  "compio-runtime-0.10.1": {
+    "commit": "11299a5aaeeb3bf1241e9ab59ce316ab6b43d0ae",
+    "evidence": [
+      {
+        "url": "https://raw.githubusercontent.com/compio-rs/compio/11299a5aaeeb3bf1241e9ab59ce316ab6b43d0ae/LICENSE",
+        "sha256": "386a2583a79c7f1381ea0ac18a3bf488d92ee71514535cdba3f0b6e2a1920aa2",
+        "local_path": "LICENSES/dependencies/compio/LICENSE"
+      }
+    ],
+    "packages": {
+      "compio-runtime": "0.10.1"
+    }
   }
 }
